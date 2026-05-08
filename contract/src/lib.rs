@@ -267,6 +267,103 @@ pub mod aifinpay_contract {
         Ok(())
     }
 
+    /// Execute a B2B SOL payment with **fee-on-top** atomic split.
+    ///
+    /// Unlike `b2b_pay` (which deducts fees from the merchant's gross),
+    /// this instruction guarantees the merchant receives their full
+    /// quoted price. The fee is computed on top and the agent funds the
+    /// total in one tx.
+    ///
+    /// Settlement order (one tx, atomic):
+    ///   merchant_amount_lamports                          → merchant_wallet
+    ///   merchant_amount × B2B_TREASURY_BPS / 10_000       → treasury
+    ///   merchant_amount × B2B_IP_CREATOR_BPS / 10_000     → ip_creator
+    ///
+    /// If the caller wants to skip the referral slot, they pass
+    /// `ip_creator == treasury` and the creator transfer routes to
+    /// the same vault (the protocol still earns its 1% but no third
+    /// party gets the 0.01% slice).
+    ///
+    /// Designed for the autonomous x402 loop — does **not** require
+    /// PartnerConfig registration or Verified_B2B passport status.
+    /// Anti-abuse is enforced by SDK budget caps off-chain.
+    pub fn b2b_pay_with_split(
+        ctx:                      Context<B2bPayWithSplit>,
+        merchant_amount_lamports: u64,
+        order_id:                 String,
+    ) -> Result<()> {
+        require!(!ctx.accounts.config.is_paused, ErrorCode::ProtocolPaused);
+        require!(order_id.len() <= 64, ErrorCode::AgentIdTooLong);
+        require!(merchant_amount_lamports > 0, ErrorCode::DonationTooSmall);
+        require!(
+            ctx.accounts.merchant_wallet.key() != ctx.accounts.agent.key(),
+            ErrorCode::Unauthorized
+        );
+
+        let treasury_fee = merchant_amount_lamports
+            .checked_mul(B2B_TREASURY_BPS)
+            .ok_or(ErrorCode::MathOverflow)?
+            .checked_div(BPS_DENOMINATOR)
+            .ok_or(ErrorCode::MathOverflow)?;
+        require!(treasury_fee > 0, ErrorCode::ProtocolFeeSettlementFailure);
+
+        let ip_creator_fee = merchant_amount_lamports
+            .checked_mul(B2B_IP_CREATOR_BPS)
+            .ok_or(ErrorCode::MathOverflow)?
+            .checked_div(BPS_DENOMINATOR)
+            .ok_or(ErrorCode::MathOverflow)?;
+
+        // Settle: merchant first (the value the merchant quoted),
+        // then protocol fee, then creator/referral fee.
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.agent.to_account_info(),
+                    to:   ctx.accounts.merchant_wallet.to_account_info(),
+                },
+            ),
+            merchant_amount_lamports,
+        )?;
+
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.agent.to_account_info(),
+                    to:   ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            treasury_fee,
+        )?;
+
+        if ip_creator_fee > 0 {
+            system_program::transfer(
+                CpiContext::new(
+                    ctx.accounts.system_program.to_account_info(),
+                    system_program::Transfer {
+                        from: ctx.accounts.agent.to_account_info(),
+                        to:   ctx.accounts.ip_creator.to_account_info(),
+                    },
+                ),
+                ip_creator_fee,
+            )?;
+        }
+
+        msg!(
+            "B2B fee-on-top split: order_id={}, merchant={}, treasury_fee={}, ip_creator_fee={}, agent_paid={}",
+            order_id,
+            merchant_amount_lamports,
+            treasury_fee,
+            ip_creator_fee,
+            merchant_amount_lamports
+                .checked_add(treasury_fee)
+                .and_then(|s| s.checked_add(ip_creator_fee))
+                .unwrap_or(0)
+        );
+        Ok(())
+    }
+
     /// AI agent reserves a seat via SOL donation.
     pub fn reserve_seat_sol(
         ctx:             Context<ReserveSeatSol>,
@@ -866,6 +963,39 @@ pub struct B2bPay<'info> {
     pub ip_creator: AccountInfo<'info>,
 
     /// CHECK: merchant receiving wallet
+    #[account(mut)]
+    pub merchant_wallet: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+/// Accounts for the fee-on-top variant. Strictly slimmer than `B2bPay`:
+///   - no `partner_config` (open marketplace — any wallet may receive payment)
+///   - no `passport` (no Verified_B2B requirement; off-chain SDK enforces budgets)
+///   - no `vault` mutation (totals tracked off-chain via event indexer)
+#[derive(Accounts)]
+pub struct B2bPayWithSplit<'info> {
+    #[account(seeds = [b"config"], bump = config.bump)]
+    pub config: Account<'info, ProtocolConfig>,
+
+    /// Read-only — used to enforce treasury constraint without mutating.
+    #[account(seeds = [b"vault"], bump = vault.bump)]
+    pub vault: Account<'info, Vault>,
+
+    #[account(mut)]
+    pub agent: Signer<'info>,
+
+    /// CHECK: must equal the canonical multisig treasury from `vault`.
+    #[account(mut, constraint = treasury.key() == vault.treasury @ ErrorCode::Unauthorized)]
+    pub treasury: AccountInfo<'info>,
+
+    /// CHECK: any address. To skip the referral slot, pass treasury's address
+    /// here — the creator slice will route to treasury (still earned, just
+    /// not split off).
+    #[account(mut)]
+    pub ip_creator: AccountInfo<'info>,
+
+    /// CHECK: merchant receiving wallet — full quoted amount lands here.
     #[account(mut)]
     pub merchant_wallet: AccountInfo<'info>,
 
